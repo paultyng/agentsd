@@ -203,7 +203,15 @@ export class SessionManager extends EventEmitter {
     return session;
   }
 
-  /** Store the resolved PID for a session. Updated on every hook event to stay fresh. */
+  hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+
+  getSessionPid(sessionId: string): number | null {
+    return this.sessions.get(sessionId)?.pid ?? null;
+  }
+
+  /** Store the resolved PID for a session. */
   setSessionPid(sessionId: string, pid: number): void {
     const session = this.sessions.get(sessionId);
     if (session) {

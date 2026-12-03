@@ -17,6 +17,8 @@ const VALID_EVENTS = new Set<HookEventName>([
 const PERMISSION_TIMEOUT_MS = 120_000;
 /** Maximum request body size (1 MB). */
 const MAX_BODY_BYTES = 1_024 * 1_024;
+/** Kill a PID lookup that hangs (e.g. lsof stuck on a network mount). */
+const PID_LOOKUP_TIMEOUT_MS = 2_000;
 
 export interface HookServerOptions {
   /** Expose GET /debug/sessions returning serialized session state. Defaults to env AGENTSD_DEBUG="1". */
@@ -30,6 +32,8 @@ export class HookServer {
   private readonly connections = new Set<Socket>();
   private readonly debugEnabled: boolean;
   private readonly permissionTimeoutMs: number;
+  /** Session IDs with a PID lookup in flight. */
+  private readonly pidLookups = new Set<string>();
 
   constructor(
     private readonly sessionManager: SessionManager,
@@ -150,7 +154,7 @@ export class HookServer {
         toolName: payload.tool_name,
         timer,
       });
-      this.resolveCallerPid(req, payload.session_id);
+      this.resolveCallerPid(req, validEvent, payload.session_id);
       return;
     }
 
@@ -160,18 +164,25 @@ export class HookServer {
     res.end("{}");
 
     // Resolve PID from the remote port (fire-and-forget, don't block response)
-    this.resolveCallerPid(req, payload.session_id);
+    this.resolveCallerPid(req, validEvent, payload.session_id);
   }
 
   /**
    * Resolve the PID of the Claude Code process from the incoming connection's remote port.
-   * Runs asynchronously after the response is sent.
+   * Runs asynchronously after the response is sent. Spawning a process blocks the event loop,
+   * so look up at most once per session (again on SessionStart) with one lookup in flight.
    */
-  private resolveCallerPid(req: IncomingMessage, sessionId: string): void {
+  private resolveCallerPid(req: IncomingMessage, event: HookEventName, sessionId: string | undefined): void {
     const remotePort = req.socket.remotePort;
-    if (!remotePort) return;
+    if (!remotePort || !sessionId || !this.sessionManager.hasSession(sessionId)) return;
+    if (event !== "SessionStart" && this.sessionManager.getSessionPid(sessionId) !== null) return;
+    if (this.pidLookups.has(sessionId)) return;
+    this.pidLookups.add(sessionId);
 
-    execFile("lsof", ["-i", `TCP:${remotePort}`, "-t", "-sTCP:ESTABLISHED"], (err, stdout) => {
+    // -b skips stat/readlink, which hang on stale network mounts.
+    const args = ["-b", "-n", "-P", "-i", `TCP:${remotePort}`, "-t", "-sTCP:ESTABLISHED"];
+    execFile("lsof", args, { timeout: PID_LOOKUP_TIMEOUT_MS, killSignal: "SIGKILL" }, (err, stdout) => {
+      this.pidLookups.delete(sessionId);
       if (err || !stdout.trim()) return;
       // lsof may return multiple PIDs; the first non-self PID is the caller
       const myPid = process.pid;
